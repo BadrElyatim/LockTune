@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <RollForward>LatestMajor</RollForward>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>LockTune</AssemblyName>
+    <RootNamespace>HeroPainter</RootNamespace>
+    <Version>2.2.0</Version>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup><EmbeddedResource Include="template.zip" LogicalName="template.zip" /><EmbeddedResource Include="sound_header.bin" LogicalName="sound_header.bin" /></ItemGroup>
+</Project>
