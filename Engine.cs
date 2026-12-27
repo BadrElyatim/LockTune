@@ -157,7 +157,7 @@ public static class Heroes
     }
 }
 
-public sealed record PackInfo(string File, string Colour);
+public sealed record PackInfo(string File, string Colour, bool Glow, bool Flat); // Glow: made by 2.4, which also turned on the game's bloom
 public sealed record BuildResult(string File, int Files, int Coloured, List<string> Overrides);
 
 public static class Painter
@@ -200,35 +200,53 @@ public static class Painter
     }
 
     /// <summary>
-    /// The glow and outline colours sit in the material itself, not in a texture. The game multiplies the glow by the
-    /// texture colour, by the material's own factor (0 = not at all, 1 = fully), so that is divided out again to keep the hue.
+    /// KovaaK's look: one solid colour without light or shadow on it. The texture goes nearly black, so the game's lights
+    /// have nothing to light up, and the material's own light is raised to make up for it. Nothing gets brighter than the
+    /// colour itself, so there is no halo.
     /// </summary>
-    static void Tint(byte[] f, Rgb c, (int Glow, int Outline, float Factor) at)
+    const float FlatLight = 0.05f;
+    static Rgb Dim(Rgb c)
+    {
+        // Grey, so the hue comes from the material's own light alone: a small part of a colour would be rounded away in a dark texture.
+        double x = Linear(Math.Max(c.R, Math.Max(c.G, c.B))) * FlatLight;
+        byte v = x == 0 ? (byte)0 : Math.Max((byte)10, (byte)Math.Round(255 * (x <= 0.0031308 ? x * 12.92 : 1.055 * Math.Pow(x, 1 / 2.4) - 0.055)));
+        v = (byte)Math.Round((v * 127 + 127) / 255 * 255 / 127.0); // as exact as the texture can store it
+        return new(v, v, v);
+    }
+
+    /// <summary>
+    /// The glow and outline colours sit in the material itself, not in a texture. The game multiplies the glow by the
+    /// texture colour, by the material's own factor (0 = not at all, 1 = fully and when the material doesn't say), so that is divided out again to keep the hue.
+    /// </summary>
+    static void Tint(byte[] f, Rgb c, bool flat, (int Glow, int Outline, float Factor, int Strength) at)
     {
         float[] lin = { Linear(c.R), Linear(c.G), Linear(c.B) };
-        var t = lin.Select(x => x == 0 ? 0 : x / (1 + (x - 1) * at.Factor)).ToArray();
+        var tex = flat ? Dim(c) : c; float[] seen = { Linear(tex.R), Linear(tex.G), Linear(tex.B) };
+        var t = lin.Select((x, i) => x == 0 ? 0 : x / (1 + (seen[i] - 1) * at.Factor)).ToArray();
         float k = t.Max() > 0 ? lin.Max() / t.Max() : 0; // never brighter than the colour itself
+        double need = flat && k > 0 ? 1.0 / k : 1, strength = Math.Min(need, 10); // the game stops at 10, so the colour carries the rest
+        BitConverter.GetBytes(strength).CopyTo(f, at.Strength);
         for (int i = 0; i < 3; i++)
         {
-            double x = t[i] * k, s = x <= 0.0031308 ? x * 12.92 : 1.055 * Math.Pow(x, 1 / 2.4) - 0.055;
-            BitConverter.GetBytes(x == 0 ? 0.0 : Math.Min(1, Math.Round(s, 6))).CopyTo(f, at.Glow + i * 8);
+            double x = t[i] * k * (need / strength), s = x <= 0.0031308 ? x * 12.92 : 1.055 * Math.Pow(x, 1 / 2.4) - 0.055;
+            BitConverter.GetBytes(x == 0 ? 0.0 : Math.Min(need / strength > 1 ? 9 : 1, Math.Round(s, 6))).CopyTo(f, at.Glow + i * 8);
             BitConverter.GetBytes((i == 0 ? c.R : i == 1 ? c.G : c.B) / 255.0).CopyTo(f, at.Outline + i * 8);
         }
     }
 
-    static MemoryStream Template(out Dictionary<string, (int Glow, int Outline, float Factor)> tints)
+    static MemoryStream Template(out Dictionary<string, (int Glow, int Outline, float Factor, int Strength)> tints)
     {
         using var res = Assembly.GetExecutingAssembly().GetManifestResourceStream("template.zip")!;
         using var zip = new ZipArchive(res);
         using (var r = new StreamReader(zip.GetEntry("glow.txt")!.Open()))
             tints = r.ReadToEnd().Split('\n').Select(l => l.Split('|')).ToDictionary(x => x[0],
-                x => (int.Parse(x[1]), int.Parse(x[2]), float.Parse(x[3], System.Globalization.CultureInfo.InvariantCulture)));
+                x => (int.Parse(x[1]), int.Parse(x[2]), float.Parse(x[3], System.Globalization.CultureInfo.InvariantCulture), int.Parse(x[4])));
         using var e = zip.GetEntry("template.vpk")!.Open();
         var ms = new MemoryStream(); e.CopyTo(ms); ms.Position = 0;
         return ms;
     }
 
-    public static (int Files, int Coloured, HashSet<string> Paths) Build(string file, Rgb colour, IReadOnlyDictionary<string, Rgb> perHero)
+    public static (int Files, int Coloured, HashSet<string> Paths) Build(string file, Rgb colour, IReadOnlyDictionary<string, Rgb> perHero, bool flat = false)
     {
         using var t = Template(out var tints);
         var tree = Vpk.ReadTree(t, out long start);
@@ -238,11 +256,11 @@ public static class Painter
         {
             var d = Vpk.ReadFile(t, start, e);
             var c = perHero.TryGetValue(Heroes.Of(e.Path), out var h) ? h : colour;
-            if (e.Path.EndsWith(".vtex_c") && Recolour(d, c)) coloured++;
-            if (tints.TryGetValue(e.Path, out var at)) Tint(d, c, at);
+            if (e.Path.EndsWith(".vtex_c") && Recolour(d, flat ? Dim(c) : c)) coloured++;
+            if (tints.TryGetValue(e.Path, out var at)) Tint(d, c, flat, at);
             files.Add((e.Path, d));
         }
-        files.Add((Marker, Encoding.UTF8.GetBytes("Made with Hero Painter\ncolour=" + colour.Hex + "\n" +
+        files.Add((Marker, Encoding.UTF8.GetBytes("Made with Hero Painter\ncolour=" + colour.Hex + (flat ? "\nlook=kovaaks" : "") + "\n" +
             string.Concat(perHero.OrderBy(x => x.Key).Select(x => $"{x.Key}={x.Value.Hex}\n")))));
         Vpk.Write(file, files);
         return (tree.Count, coloured, tree.Select(x => x.Path).ToHashSet());
@@ -286,14 +304,14 @@ public static class Painter
                 var m = Vpk.ReadTree(s, out long st).FirstOrDefault(e => e.Path == marker);
                 if (m == null) continue;
                 var txt = Encoding.UTF8.GetString(Vpk.ReadFile(s, st, m));
-                return new PackInfo(f, Regex.Match(txt, "colour=(#[0-9A-F]{6})").Groups[1].Value);
+                return new PackInfo(f, Regex.Match(txt, "colour=(#[0-9A-F]{6})").Groups[1].Value, Regex.IsMatch(txt, @"^glow=(?!1\s)\d", RegexOptions.Multiline), txt.Contains("\nlook=kovaaks\n"));
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or IndexOutOfRangeException or ArgumentException) { }
         return null;
     }
 
-    public static BuildResult Apply(string addons, Rgb colour, IReadOnlyDictionary<string, Rgb> perHero) =>
-        Install(addons, Marker, tmp => Build(tmp, colour, perHero));
+    public static BuildResult Apply(string addons, Rgb colour, IReadOnlyDictionary<string, Rgb> perHero, bool flat = false) =>
+        Install(addons, Marker, tmp => Build(tmp, colour, perHero, flat));
 
     /// <summary>Writes a pack over our earlier one with the same marker, or into the lowest free slot.</summary>
     public static BuildResult Install(string addons, string marker, Func<string, (int Files, int Coloured, HashSet<string> Paths)> build)

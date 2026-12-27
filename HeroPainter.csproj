@@ -9,7 +9,7 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <AssemblyName>LockTune</AssemblyName>
     <RootNamespace>HeroPainter</RootNamespace>
-    <Version>2.2.0</Version>
+    <Version>2.6.1</Version>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
   <ItemGroup><EmbeddedResource Include="template.zip" LogicalName="template.zip" /><EmbeddedResource Include="sound_header.bin" LogicalName="sound_header.bin" /></ItemGroup>

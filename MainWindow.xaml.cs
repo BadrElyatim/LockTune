@@ -19,6 +19,7 @@ public sealed class ColourSet
     public string Name { get; set; } = "";
     public string Colour { get; set; } = "#00FF00";
     public Dictionary<string, string> Heroes { get; set; } = new();
+    public int Glow { get; set; } // 0 = normal look, 1 = KovaaK's look (2.4 saved its glow strength here)
 }
 
 public sealed class Settings
@@ -39,9 +40,17 @@ public partial class MainWindow : Window
     Rgb _colour;
     bool _syncing;
 
+    bool Flat => LookFlat.IsChecked == true;
+    void Look_Checked(object s, RoutedEventArgs e) => RefreshLook();
+    void RefreshLook()
+    {
+        if (LookText == null) return; // the window is still being made
+        LookText.Text = Flat ? "One solid colour, no shadows and no glow." : "The game's light and shadows show on the colour.";
+    }
+
     static bool _testRun; // started with its own --data folder, so it never touches the real game
 
-    public MainWindow(string? dataDir_, string? addons, string? user = null, string? kovaaks = null)
+    public MainWindow(string? dataDir_, string? addons, string? user = null, string? kovaaks = null, string? trainer = null)
     {
         InitializeComponent();
         var dataDir = dataDir_ ?? DataFolder();
@@ -65,6 +74,7 @@ public partial class MainWindow : Window
         Say("Pick a page on the left.");
         Watch();
         RefreshSoundCap();
+        SetUpTrainer(trainer);
     }
 
     /// <summary>The app was called Hero Painter before 2.0: its colours, choices and undo logs are taken over once.</summary>
@@ -93,11 +103,12 @@ public partial class MainWindow : Window
     {
         _hero.Clear();
         foreach (var (k, v) in set.Heroes) if (Heroes.All.Contains(k) && Rgb.TryParse(v, out var c)) _hero[k] = c;
+        (set.Glow > 0 ? LookFlat : LookNormal).IsChecked = true;
         SetColour(Rgb.TryParse(set.Colour, out var m) ? m : new Rgb(0, 255, 0));
         RefreshHeroes();
     }
 
-    ColourSet Snapshot(string name) => new() { Name = name, Colour = _colour.Hex, Heroes = _hero.ToDictionary(x => x.Key, x => x.Value.Hex) };
+    ColourSet Snapshot(string name) => new() { Name = name, Colour = _colour.Hex, Glow = Flat ? 1 : 0, Heroes = _hero.ToDictionary(x => x.Key, x => x.Value.Hex) };
 
     void Save()
     {
@@ -116,7 +127,7 @@ public partial class MainWindow : Window
         Swatch.Background = Logo.Background = Brush(c.Hex);
         if (!fromBox) { _syncing = true; HexBox.Text = c.Hex; _syncing = false; }
         HexBox.ClearValue(BorderBrushProperty);
-        ApplyButton.IsEnabled = true;
+        ApplyButton.IsEnabled = true; RefreshLook();
         if (HeroList.Items.Count > 0) RefreshHeroes();
     }
 
@@ -138,6 +149,7 @@ public partial class MainWindow : Window
             HeroList.Items.Add(item);
         }
         Find<ScrollViewer>(HeroList)?.ScrollToVerticalOffset(top);
+        HeroResetButton.IsEnabled = _hero.Count > 0;
         HeroCount.Text = _hero.Count == 0 ? "All use the main colour" : $"{_hero.Count} with their own";
     }
 
@@ -170,10 +182,10 @@ public partial class MainWindow : Window
         SideStatus.Text = ok ? "Addons folder found" : "Addons folder not found";
         var ours = ok ? Painter.FindOurs(_s.Addons!) : null;
         InstalledSwatch.Background = ours != null && ours.Colour != "" ? Brush(ours.Colour) : System.Windows.Media.Brushes.Transparent;
-        InstalledText.Text = ours != null ? $"Main colour {ours.Colour}\nInstalled as {Path.GetFileName(ours.File)}" : "Heroes have their normal colours";
+        InstalledText.Text = ours != null ? $"Main colour {ours.Colour}{(ours.Glow ? ", glowing" : ours.Flat ? ", KovaaK's look" : "")}\nInstalled as {Path.GetFileName(ours.File)}" : "Heroes have their normal colours";
         var fps = Fps();
         HomeMore.Text = $"Stretched view: {(Size(_s.Stretch) is var (w, h) ? $"{w} × {h}" : "off")}\nHit sounds from KovaaK's: {(ok && Painter.FindOurs(_s.Addons!, Painter.SoundMarker) != null ? "on" : "off")}\nFPS settings: {(fps.Found ? $"{fps.On().Count + (SoundCap.Installed(_s.Addons) ? 1 : 0)} of {FpsSettings.All.Length} on" : "not found yet")}";
-        RemoveButton.IsEnabled = ours != null;
+        RemoveButton.IsEnabled = NormalButton.IsEnabled = ours != null;
         bool off = ok && Painter.ModsEnabled(_s.Addons!) == false;
         ModsWarning.Visibility = off ? Visibility.Visible : Visibility.Collapsed;
         ModsWarning.Text = "Deadlock isn't set up to load mods right now. Start it with your mod manager's modded launch.";
@@ -185,6 +197,7 @@ public partial class MainWindow : Window
         PageColour.Visibility = NavColour.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         PageKovaaks.Visibility = NavKovaaks.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         ApplyButton.Visibility = NavColour.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        NormalButton.Visibility = ApplyButton.Visibility;
         PageFps.Visibility = NavFps.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         if (NavFps.IsChecked == true) ReadFps();
         PageView.Visibility = NavView.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
@@ -258,18 +271,21 @@ public partial class MainWindow : Window
     async void Apply_Click(object s, RoutedEventArgs e)
     {
         if (_s.Addons == null || !Directory.Exists(Path.GetDirectoryName(_s.Addons))) { NavFolder.IsChecked = true; Say("Choose Deadlock's addons folder first."); return; }
+        var fps = Fps(); bool flat = Flat, bloom = fps.Found && Glowing(); // colours from 2.4 may have turned bloom on: put it back
+        if (bloom && GameRunning()) { Say("Close Deadlock first. This turns the old glow off in the video settings, and the game saves its own when it closes."); return; }
         ApplyButton.IsEnabled = false; Say("Painting…");
         var (dir, colour, per) = (_s.Addons, _colour, new Dictionary<string, Rgb>(_hero));
         try
         {
             Directory.CreateDirectory(dir);
-            var r = await Task.Run(() => Painter.Apply(dir, colour, per));
+            var r = await Task.Run(() => Painter.Apply(dir, colour, per, flat));
+            if (bloom) fps.SetGlow(false);
             Save();
-            Say($"Applied {colour.Hex}{(per.Count > 0 ? $" and {Plural(per.Count, "hero colour")}" : "")}: wrote {Path.GetFileName(r.File)}. " +
+            Say($"Applied {colour.Hex}{(per.Count > 0 ? $" and {Plural(per.Count, "hero colour")}" : "")}{(flat ? " with the KovaaK's look" : "")}: wrote {Path.GetFileName(r.File)}. " +
                 (GameRunning() ? "Restart Deadlock to see it." : "Start Deadlock to see it.") +
                 (r.Overrides.Count > 0 ? $" Note: {string.Join(", ", r.Overrides)} loads first and changes some of the same files, so those parts keep that mod's look." : ""));
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
             Say(GameRunning() ? "Deadlock is using the old pack. Close the game and apply again." : "Couldn't write the pack: " + ex.Message);
         }
@@ -279,8 +295,13 @@ public partial class MainWindow : Window
     void Remove_Click(object s, RoutedEventArgs e)
     {
         if (_s.Addons == null || Painter.FindOurs(_s.Addons) is not { } p) return;
+        if (p.Glow && GameRunning()) { Say("Close Deadlock first, then remove the colours."); return; }
         if (MessageBox.Show(this, $"Remove {Path.GetFileName(p.File)}? Heroes go back to normal. Your colours stay saved here.", "LockTune", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
-        try { File.Delete(p.File); Say("Removed. Heroes are back to normal the next time Deadlock starts."); }
+        RemoveColours(p);
+    }
+    void RemoveColours(PackInfo p)
+    {
+        try { File.Delete(p.File); if (p.Glow && Fps() is { Found: true } f) f.SetGlow(false); Say("Removed. Heroes are back to normal the next time Deadlock starts."); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Say(GameRunning() ? "Deadlock is using the pack. Close the game and try again." : "Couldn't remove it: " + ex.Message); }
         RefreshHome();
     }

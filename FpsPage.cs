@@ -10,6 +10,8 @@ namespace HeroPainter;
 
 public partial class MainWindow
 {
+    /// <summary>True when the colours in the game are ones that glow.</summary>
+    bool Glowing() => Directory.Exists(_s.Addons) && Painter.FindOurs(_s.Addons!)?.Glow == true;
     FpsSettings Fps() => new(_user, _s.Addons, _data);
 
     void ReadFps()
@@ -47,7 +49,7 @@ public partial class MainWindow
         try
         {
             var ids = FpsBasic.Children.OfType<CheckBox>().Concat(FpsLooks.Children.OfType<CheckBox>()).Where(b => b.IsChecked == true && b.IsEnabled).Select(b => (string)b.Tag).ToList();
-            int n = Fps().Apply(ids); string note = "";
+            int n = Fps().Apply(ids, Glowing()); string note = "";
             if (ids.Contains(FpsSettings.Sound))
             {
                 Directory.CreateDirectory(_s.Addons!);
@@ -64,7 +66,7 @@ public partial class MainWindow
     void FpsUndo_Click(object s, RoutedEventArgs e)
     {
         if (GameRunning()) { Say("Close Deadlock first, then undo."); return; }
-        try { Fps().Undo(); SoundCap.Remove(_s.Addons); ReadFps(); Say("Your old settings are back."); }
+        try { Fps().Apply(Array.Empty<string>(), Glowing()); SoundCap.Remove(_s.Addons); ReadFps(); Say("Your old settings are back."); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { Say("Couldn't undo: " + ex.Message); }
     }
 }

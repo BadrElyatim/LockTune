@@ -10,20 +10,21 @@ public partial class App : System.Windows.Application
     {
         base.OnStartup(e);
         string? Arg(string n) { int i = Array.IndexOf(e.Args, n); return i >= 0 && i + 1 < e.Args.Length ? e.Args[i + 1] : null; }
-        // LockTune.exe --build out.vpk --colour #FF8000 [--hero "Shiv=#00FF00"]   (no window)
+        bool flat = Array.IndexOf(e.Args, "--flat") >= 0; // KovaaK's look: solid colours without light or shadow
+        // LockTune.exe --build out.vpk --colour #FF8000 [--hero "Shiv=#00FF00"] [--flat]   (no window)
         if (Arg("--build") is string file)
         {
             var per = new Dictionary<string, Rgb>();
             if (Arg("--hero")?.Split('=') is { Length: 2 } h && Rgb.TryParse(h[1], out var hc)) per[h[0]] = hc;
             if (!Rgb.TryParse(Arg("--colour"), out var c)) { Shutdown(2); return; }
-            try { Painter.Build(file, c, per); Shutdown(0); } catch { Shutdown(1); }
+            try { Painter.Build(file, c, per, flat); Shutdown(0); } catch { Shutdown(1); }
             return;
         }
-        // LockTune.exe --apply addonsFolder --colour #FF8000   (no window; result in the exit code)
+        // LockTune.exe --apply addonsFolder --colour #FF8000 [--flat]   (no window; result in the exit code)
         if (Arg("--apply") is string dir)
         {
             if (!Rgb.TryParse(Arg("--colour"), out var c)) { Shutdown(2); return; }
-            try { Shutdown(Painter.Apply(dir, c, new Dictionary<string, Rgb>()).Overrides.Count > 0 ? 10 : 0); } catch { Shutdown(1); }
+            try { Shutdown(Painter.Apply(dir, c, new Dictionary<string, Rgb>(), flat).Overrides.Count > 0 ? 10 : 0); } catch { Shutdown(1); }
             return;
         }
         // LockTune.exe --wav in.ogg --out out.wav   (no window; checks the sound decoder)
@@ -58,6 +59,6 @@ public partial class App : System.Windows.Application
         }
         // LockTune.exe --migrate oldFolder --to newFolder   (no window; checks taking over Hero Painter's data)
         if (Arg("--migrate") is string mig) { Shutdown(HeroPainter.MainWindow.Migrate(mig, Arg("--to")!) == Arg("--to") ? 0 : 1); return; }
-        new MainWindow(Arg("--data"), Arg("--addons"), Arg("--user"), Arg("--kovaaks")).Show();
+        new MainWindow(Arg("--data"), Arg("--addons"), Arg("--user"), Arg("--kovaaks"), Arg("--trainer")).Show();
     }
 }

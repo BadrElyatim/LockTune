@@ -37,6 +37,20 @@
             <Button Content="Choose colours" Click="GoColour_Click" Margin="0,0,8,0"/>
             <Button x:Name="RemoveButton" Content="Remove colours" Click="Remove_Click"/>
           </WrapPanel></StackPanel></Border>
+        <Border x:Name="TrainerCard" Style="{StaticResource CardBox}" Margin="0,14,0,0" Visibility="Collapsed"><DockPanel>
+          <Button x:Name="TrainerButton" DockPanel.Dock="Right" Style="{StaticResource Primary}" Click="Trainer_Click" VerticalAlignment="Center" Margin="16,0,0,0"/>
+          <StackPanel>
+            <TextBlock Text="Aim trainer" Style="{StaticResource H2}"/>
+            <TextBlock x:Name="TrainerText" Style="{StaticResource DimText}" Margin="0,6,0,0"/>
+          </StackPanel>
+        </DockPanel></Border>
+        <Border x:Name="RemCard" Style="{StaticResource CardBox}" Margin="0,14,0,0" Visibility="Collapsed"><DockPanel>
+          <Button x:Name="RemButton" DockPanel.Dock="Right" Style="{StaticResource Primary}" Click="Rem_Click" VerticalAlignment="Center" Margin="16,0,0,0"/>
+          <StackPanel>
+            <TextBlock Text="Rem routes" Style="{StaticResource H2}"/>
+            <TextBlock x:Name="RemText" Style="{StaticResource DimText}" Margin="0,6,0,0"/>
+          </StackPanel>
+        </DockPanel></Border>
       </StackPanel>
 
       <Grid x:Name="PageColour" Visibility="Collapsed">
@@ -52,6 +66,12 @@
             <TextBox x:Name="HexBox" Width="100" MaxLength="7" TextChanged="Hex_Changed" AutomationProperties.Name="Hex colour"/>
           </WrapPanel>
           <WrapPanel x:Name="Presets" Margin="0,14,0,0"/>
+          <WrapPanel Margin="0,6,0,0">
+            <TextBlock Text="Look" Style="{StaticResource H2}" VerticalAlignment="Center" Margin="0,0,14,0"/>
+            <RadioButton x:Name="LookNormal" Content="Normal" Style="{StaticResource Choice}" GroupName="look" IsChecked="True" Checked="Look_Checked"/>
+            <RadioButton x:Name="LookFlat" Content="KovaaK's" Style="{StaticResource Choice}" GroupName="look" Checked="Look_Checked"/>
+            <TextBlock x:Name="LookText" Style="{StaticResource DimText}" VerticalAlignment="Center" Margin="8,0,0,0"/>
+          </WrapPanel>
         </StackPanel></Border>
         <Grid Grid.Row="2" Margin="0,14,0,0">
           <Grid.ColumnDefinitions><ColumnDefinition Width="4*"/><ColumnDefinition Width="14"/><ColumnDefinition Width="5*"/></Grid.ColumnDefinitions>
@@ -75,7 +95,7 @@
             <WrapPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
               <Button Content="Set colour…" Click="HeroPick_Click" Margin="0,0,8,0" ToolTip="Or double-click a hero"/>
               <Button Content="Use main" Click="HeroClear_Click" Margin="0,0,8,0" ToolTip="Give the selected heroes the main colour again"/>
-              <Button Content="Reset all" Click="HeroReset_Click"/>
+              <Button x:Name="HeroResetButton" Content="All use main" Click="HeroReset_Click" ToolTip="Give every hero the main colour again"/>
             </WrapPanel>
             <ListBox x:Name="HeroList" SelectionMode="Extended" MouseDoubleClick="HeroPick_Click"/>
           </DockPanel></Border>
@@ -182,6 +202,7 @@
 
       <DockPanel Grid.Row="1" Margin="0,14,0,0">
         <Button x:Name="ApplyButton" DockPanel.Dock="Right" Content="Apply to game" Style="{StaticResource Primary}" Padding="22,10" Click="Apply_Click" VerticalAlignment="Top" Margin="16,0,0,0"/>
+        <Button x:Name="NormalButton" DockPanel.Dock="Right" Content="Back to normal" Padding="16,10" Click="Remove_Click" VerticalAlignment="Top" Margin="16,0,-6,0" ToolTip="Takes the colours out of the game. Heroes look normal again."/>
         <TextBlock x:Name="Status" Style="{StaticResource DimText}" MinHeight="36" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/>
       </DockPanel>
     </Grid>

@@ -14,13 +14,13 @@ Close Deadlock before you apply anything, then start the game again.
 
 ## What it does
 
-- **Colour:** paints every hero in one flat colour, with a different colour for single heroes if you want.
+- **Colour:** paints every hero in one flat colour, with a different colour for single heroes if you want. The **KovaaK's** look makes it one solid colour without shadows.
 - **KovaaK's import:** brings over your sensitivity, crosshair and hit sounds.
 - **Stretched view:** makes the world wider and keeps the HUD at its normal shape. Keep LockTune open while you play: it changes your screen resolution when Deadlock starts and puts it back when it closes.
 - **Max FPS:** turns on lighter game settings. You choose which ones.
 
 The KovaaK's, stretched view and Max FPS pages each have an **Undo** button.
-To remove the hero colours, delete the `pakNN_dir.vpk` file the app named when you applied them.
+To remove the hero colours, press **Back to normal** on the Colour page.
 
 ![Colour page](docs/colour.png)
 ![Stretched view page](docs/stretched.png)

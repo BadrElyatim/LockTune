@@ -18,6 +18,11 @@ public sealed class FpsSettings
     /// <summary>This one is a small pack (SoundCap), not a value in a file.</summary>
     public const string Sound = "sound";
 
+    /// <summary>Colours only get a halo with the game's bloom on. The Colour page turns this on, last, so it wins over "Lowest video settings".</summary>
+    public const string Glow = "glow";
+    static readonly FpsOption Bloom = new(Glow, "", "", false, false,
+        ("setting.r_effects_bloom", "true"), ("setting.r_post_bloom", "true"), ("r_effects_bloom", "1"), ("r_post_bloom", "1"), ("mat_tonemap_bloom_scale", "-1"));
+
     public static readonly FpsOption[] All =
     {
         new("limit", "No FPS limit", "Removes the cap on frames per second during a match.", true, true, ("fps_max", "0")),
@@ -52,7 +57,7 @@ public sealed class FpsSettings
     public bool Found => File.Exists(_info) && File.Exists(_video);
     public bool CanUndo => File.Exists(_undo);
     List<Change> Log => CanUndo ? JsonSerializer.Deserialize<List<Change>>(File.ReadAllText(_undo)) ?? new() : new();
-    public HashSet<string> Mine => Log.Select(c => c.Id).ToHashSet();
+    public HashSet<string> Mine => Log.Select(c => c.Id).Where(i => i != Glow).ToHashSet();
 
     // Latin-1 keeps every byte of the file as it was.
     static string Read(string f) => File.ReadAllText(f, Encoding.Latin1);
@@ -73,35 +78,53 @@ public sealed class FpsSettings
     bool IsOn(FpsOption o, Dictionary<string, string> text) => o.Values.Length > 0 && Targets(o).All(t =>
         Line(t.Key).Matches(text[t.File]) is { Count: > 0 } m ? m.All(x => Norm(x.Value) == Norm(t.Value)) : t.File != _info);
     Dictionary<string, string> Texts() => new[] { _info, _video, _machine }.Where(File.Exists).ToDictionary(f => f, Read);
-    public HashSet<string> On() { var t = Texts(); return All.Where(o => IsOn(o, t)).Select(o => o.Id).ToHashSet(); }
+    public HashSet<string> On() { var t = Texts(); Revert(t, Log.Where(c => c.Id == Glow)); return All.Where(o => IsOn(o, t)).Select(o => o.Id).ToHashSet(); }
 
     /// <summary>Turns on exactly these options, on top of what the files had before this app changed them.</summary>
-    public int Apply(ICollection<string> ids)
+    public int Apply(ICollection<string> ids, bool glow)
     {
         var text = Texts(); var before = new Dictionary<string, string>(text);
-        Revert(text);
+        Revert(text, Log);
         var log = new List<Change>();
-        foreach (var o in All.Where(o => ids.Contains(o.Id) && !IsOn(o, text)))
-            foreach (var (file, key, value) in Targets(o))
-            {
-                var m = Line(key).Matches(text[file]);
-                if (m.Count == 0 && file != _info || m.Count > 0 && m.All(x => Norm(x.Value) == Norm(value))) continue;
-                log.Add(new(o.Id, file, key, value, m.Select(x => x.Value).ToArray()));
-                text[file] = m.Count > 0 ? Line(key).Replace(text[file], value) : Insert(text[file], key, value);
-            }
+        foreach (var o in All.Where(o => ids.Contains(o.Id) && !IsOn(o, text))) Set(o, text, log);
+        if (glow) Set(Bloom, text, log);
+        Write(text, before, log);
+        return log.Select(c => c.Id).Where(i => i != Glow).Distinct().Count();
+    }
+
+    /// <summary>Turns bloom on or puts it back, and leaves every other setting alone.</summary>
+    public void SetGlow(bool on)
+    {
+        var text = Texts(); var before = new Dictionary<string, string>(text); var log = Log;
+        Revert(text, log.Where(c => c.Id == Glow)); log.RemoveAll(c => c.Id == Glow);
+        if (on) Set(Bloom, text, log);
+        Write(text, before, log);
+    }
+
+    void Set(FpsOption o, Dictionary<string, string> text, List<Change> log)
+    {
+        foreach (var (file, key, value) in Targets(o))
+        {
+            var m = Line(key).Matches(text[file]);
+            // Bloom is on unless a line turns it off, so no lines are added for it.
+            if (m.Count == 0 && (file != _info || o.Id == Glow) || m.Count > 0 && m.All(x => Norm(x.Value) == Norm(value))) continue;
+            log.Add(new(o.Id, file, key, value, m.Select(x => x.Value).ToArray()));
+            text[file] = m.Count > 0 ? Line(key).Replace(text[file], value) : Insert(text[file], key, value);
+        }
+    }
+
+    void Write(Dictionary<string, string> text, Dictionary<string, string> before, List<Change> log)
+    {
         // The undo log goes first: if a write fails half way, undo still knows about every change.
         if (log.Count > 0) { Directory.CreateDirectory(Path.GetDirectoryName(_undo)!); File.WriteAllText(_undo + ".new", JsonSerializer.Serialize(log)); File.Move(_undo + ".new", _undo, true); }
         foreach (var (f, t) in text) if (t != before[f]) Save(f, t);
-        if (log.Count == 0) File.Delete(_undo);
-        return log.Select(c => c.Id).Distinct().Count();
+        if (log.Count == 0 && CanUndo) File.Delete(_undo);
     }
 
-    public void Undo() { var text = Texts(); var before = new Dictionary<string, string>(text); Revert(text); foreach (var (f, t) in text) if (t != before[f]) Save(f, t); File.Delete(_undo); }
-
     // A value that something else changed since (a game update, a mod manager, the game's own menu) is left alone.
-    void Revert(Dictionary<string, string> text)
+    void Revert(Dictionary<string, string> text, IEnumerable<Change> log)
     {
-        foreach (var c in Enumerable.Reverse(Log).Where(c => text.ContainsKey(c.File)))
+        foreach (var c in log.Reverse().Where(c => text.ContainsKey(c.File)))
         {
             var m = Line(c.Key).Matches(text[c.File]);
             if (c.Old.Length == 0) text[c.File] = new Regex($@"^[ \t]*""{Regex.Escape(c.Key)}""[ \t]+""{Regex.Escape(c.New)}""[ \t]*\r?\n", RegexOptions.Multiline).Replace(text[c.File], "", 1);
