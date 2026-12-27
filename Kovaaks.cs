@@ -179,6 +179,13 @@ public static class Kovaaks
         return new Reticle("dot", false, 4, border / area < 0.1 ? 0 : 1, 2, 16, 4, 0, colour, black);
     }
 
+    /// <summary>Which sounds a pack holds and how loud, written into the pack so the app can tell whether it's still the same.</summary>
+    public static string SoundText(KovaaksSettings k, double volume)
+    {
+        string L(string[] f) => string.Join(";", f.Select(Path.GetFileNameWithoutExtension));
+        return $"sounds={L(k.Body)}|{L(k.Head)}|{L(k.Kill)}\nvolume={volume * 100:0}\n";
+    }
+
     static float Peak(double volume) => (float)(0.8 * Math.Clamp(volume, 0, 1)); // Deadlock's own hit sounds peak at about 0.8
     public static byte[] Preview(string file, double volume) => Pcm.Load(file, 3).Loud().ToWav(Peak(volume));
 
@@ -197,7 +204,7 @@ public static class Kovaaks
                 for (int i = 0; i < 6; i++) files.Add(($"sounds/hit_indicators/damage_{kind}_{i + 1:00}.vsnd_c", data[i % data.Length]));
         }
         if (files.Count == 0) throw new InvalidDataException("KovaaK's has no hit sounds set.");
-        files.Add((Painter.SoundMarker, Encoding.UTF8.GetBytes("Made with Hero Painter\n")));
+        files.Add((Painter.SoundMarker, Encoding.UTF8.GetBytes("Made with LockTune\n" + SoundText(k, volume))));
         return Painter.Install(addons, Painter.SoundMarker, tmp => { Vpk.Write(tmp, files); return (files.Count - 1, 0, files.Select(x => x.Item1).ToHashSet()); });
     }
 }
@@ -255,7 +262,7 @@ public sealed class DeadlockSettings
     // Latin-1 keeps every byte of the file as it was.
     internal static List<Change> Write(string file, IEnumerable<(string Key, string Value)> values)
     {
-        var text = File.ReadAllText(file, Encoding.Latin1); var old = new List<Change>(); var start = text;
+        var text = Text(file); var old = new List<Change>(); var start = text;
         foreach (var (key, value) in values)
         {
             var m = Find(file, key).Match(text);
@@ -269,8 +276,7 @@ public sealed class DeadlockSettings
         return old;
     }
 
-    /// <summary>Returns how many values changed. The first import's old values are kept, so undo goes back to before any import.</summary>
-    public int Import(KovaaksSettings k, bool sens, bool crosshair)
+    static (List<(string Key, string Value)> Hero, List<(string Key, string Value)> Cvar) Values(KovaaksSettings k, bool sens, bool crosshair)
     {
         string N(double v) => v.ToString("0.#####", CultureInfo.InvariantCulture);
         var hero = new List<(string, string)>(); var cvar = new List<(string, string)>();
@@ -295,8 +301,39 @@ public sealed class DeadlockSettings
             H("color_r", c.Fill.R); H("color_g", c.Fill.G); H("color_b", c.Fill.B);
             H("outline_color_r", c.Border.R); H("outline_color_g", c.Border.G); H("outline_color_b", c.Border.B);
         }
-        var log = CanUndo ? JsonSerializer.Deserialize<List<Change>>(File.ReadAllText(_undo)) ?? new() : new();
-        int n = 0;
+        return (hero, cvar);
+    }
+
+    static string Text(string file) => File.ReadAllText(file, Encoding.Latin1);
+
+    /// <summary>True when an import would change nothing. A value that a file doesn't have can't be written either, so it doesn't count.</summary>
+    public bool Same(KovaaksSettings k, bool sens, bool crosshair)
+    {
+        var (hero, cvar) = Values(k, sens, crosshair);
+        bool Ok(string file, List<(string Key, string Value)> v) { var t = Text(file); return v.All(x => Find(file, x.Key).Match(t) is var m && (!m.Success || m.Value == x.Value)); }
+        return HeroFiles.All(f => Ok(f, hero)) && (cvar.Count == 0 || !File.Exists(Convars) || Ok(Convars!, cvar));
+    }
+
+    /// <summary>The sensitivity and crosshair that are set in Deadlock now. Null when they can't be read, or when each hero has its own crosshair colours.</summary>
+    public (double? Sens, Reticle? Crosshair) Now()
+    {
+        if (HeroFiles.FirstOrDefault() is not string file) return (null, null);
+        var t = Text(file);
+        string S(string key) => Find(file, key).Match(t).Value;
+        double N(string key, double d = 0) => double.TryParse(S(key), NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : d;
+        int I(string key) => (int)Math.Clamp(Math.Round(N("crosshair_" + key)), 0, 255);
+        double? sens = N("mouse_sensitivity") is > 0 and var x ? x : null;
+        bool lines = N("crosshair_pip_opacity") > 0, dot = N("crosshair_dot_opacity") > 0;
+        if (S("crosshair_themed") != "false" || !lines && !dot) return (sens, null);
+        return (sens, new Reticle(lines ? "cross" : "dot", true, dot ? I("dot_size") : 0, N("crosshair_dot_outline_opacity") > 0 ? I("dot_outline_border") : 0, I("pip_width"), I("pip_height"), I("pip_gap"),
+            N("crosshair_pip_outline_opacity") > 0 ? I("pip_outline_border") : 0, new Rgb((byte)I("color_r"), (byte)I("color_g"), (byte)I("color_b")), new Rgb((byte)I("outline_color_r"), (byte)I("outline_color_g"), (byte)I("outline_color_b"))));
+    }
+
+    /// <summary>Returns how many values changed. The first import's old values are kept, so undo goes back to before any import.</summary>
+    public int Import(KovaaksSettings k, bool sens, bool crosshair)
+    {
+        var (hero, cvar) = Values(k, sens, crosshair);
+        var log = Log(); int n = 0;
         void Do(string file, List<(string, string)> v)
         {
             var done = Write(file, v); n += done.Count;
@@ -308,13 +345,20 @@ public sealed class DeadlockSettings
         return n;
     }
 
-    public int Undo()
+    List<Change> Log() => CanUndo ? JsonSerializer.Deserialize<List<Change>>(File.ReadAllText(_undo)) ?? new() : new();
+    static bool IsCross(Change c) => c.Key.StartsWith("crosshair_");
+
+    /// <summary>The parts that an import changed, so there is something to put back.</summary>
+    public (bool Sens, bool Cross) Mine { get { var log = Log(); return (log.Any(x => !IsCross(x)), log.Any(IsCross)); } }
+
+    /// <summary>Puts back what was there before the first import: both parts, or only one of them.</summary>
+    public int Undo(bool sens = true, bool crosshair = true)
     {
         if (!CanUndo) return 0;
-        int n = 0;
-        foreach (var g in (JsonSerializer.Deserialize<List<Change>>(File.ReadAllText(_undo)) ?? new()).GroupBy(x => x.File))
+        int n = 0; var log = Log(); var back = log.Where(x => IsCross(x) ? crosshair : sens).ToList();
+        foreach (var g in back.GroupBy(x => x.File))
             if (File.Exists(g.Key)) n += Write(g.Key, g.Select(x => (x.Key, x.Old))).Count;
-        File.Delete(_undo);
+        if (back.Count == log.Count) File.Delete(_undo); else File.WriteAllText(_undo, JsonSerializer.Serialize(log.Except(back)));
         return n;
     }
 }

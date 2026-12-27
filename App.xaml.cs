@@ -1,5 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
 using System.Windows;
 
 namespace HeroPainter;
@@ -59,6 +63,27 @@ public partial class App : System.Windows.Application
         }
         // LockTune.exe --migrate oldFolder --to newFolder   (no window; checks taking over Hero Painter's data)
         if (Arg("--migrate") is string mig) { Shutdown(HeroPainter.MainWindow.Migrate(mig, Arg("--to")!) == Arg("--to") ? 0 : 1); return; }
-        new MainWindow(Arg("--data"), Arg("--addons"), Arg("--user"), Arg("--kovaaks"), Arg("--trainer")).Show();
+        if (First(Arg("--data"))) new MainWindow(Arg("--data"), Arg("--addons"), Arg("--user"), Arg("--kovaaks"), Arg("--trainer")).Show(); else Shutdown(0);
+    }
+
+    EventWaitHandle? _show; // exists for as long as the app runs
+    [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int process);
+
+    /// <summary>One window for each settings folder, because two would both switch the screen. A second start brings the first window to the front.</summary>
+    bool First(string? data)
+    {
+        try
+        {
+            _show = new EventWaitHandle(false, EventResetMode.AutoReset, "LockTune." + (data == null ? "window" : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(System.IO.Path.GetFullPath(data).ToLowerInvariant())))), out bool first);
+            if (!first) { AllowSetForegroundWindow(-1); _show.Set(); return false; }
+            ThreadPool.RegisterWaitForSingleObject(_show, (_, _) => Dispatcher.BeginInvoke(() =>
+            {
+                if (MainWindow is not { } w) return;
+                if (w.WindowState == WindowState.Minimized) SystemCommands.RestoreWindow(w);
+                w.Activate();
+            }), null, -1, false);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or System.IO.IOException or WaitHandleCannotBeOpenedException) { } // the other one runs as administrator
+        return true;
     }
 }

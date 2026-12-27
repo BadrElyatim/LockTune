@@ -3,14 +3,19 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text.Json;
-using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
-using System.Windows.Media;
+using System.Windows.Input;
+using System.Windows.Media.Animation;
+using System.Windows.Threading;
+using Brush = System.Windows.Media.Brush;
 using Button = System.Windows.Controls.Button;
-using MessageBox = System.Windows.MessageBox;
-using Orientation = System.Windows.Controls.Orientation;
+using KeyEventArgs = System.Windows.Input.KeyEventArgs;
+using RadioButton = System.Windows.Controls.RadioButton;
+using SolidColorBrush = System.Windows.Media.SolidColorBrush;
 
 namespace HeroPainter;
 
@@ -29,26 +34,22 @@ public sealed class Settings
     public bool KeepHud { get; set; } = true;
     public ColourSet Current { get; set; } = new();
     public List<ColourSet> Sets { get; set; } = new();
+    public double[]? Window { get; set; } // left, top, width, height, 1 = maximised
 }
 
+/// <summary>The window around the pages: the menu, the message, and the bar that says whether a page is in the game. Every page has its own file.</summary>
 public partial class MainWindow : Window
 {
-    static readonly string[] PresetHex = { "#000000", "#FFFFFF", "#FF0000", "#FF8000", "#FFFF00", "#00FF00", "#00FFFF", "#0060FF", "#8000FF", "#FF40A0", "#FF00FF", "#808080" };
     readonly string _file;
     readonly Settings _s;
-    readonly Dictionary<string, Rgb> _hero = new();
-    Rgb _colour;
-    bool _syncing;
-
-    bool Flat => LookFlat.IsChecked == true;
-    void Look_Checked(object s, RoutedEventArgs e) => RefreshLook();
-    void RefreshLook()
-    {
-        if (LookText == null) return; // the window is still being made
-        LookText.Text = Flat ? "One solid colour, no shadows and no glow." : "The game's light and shadows show on the colour.";
-    }
-
+    bool _syncing; // the app is filling in a page, nobody is choosing anything
     static bool _testRun; // started with its own --data folder, so it never touches the real game
+
+    /// <summary>What a page shows at the bottom. Blocked: why nothing can be applied right now. Nothing: nothing is chosen that would change the game.</summary>
+    sealed record State(Lamp Lamp, string Now, bool CanUndo, string? Blocked = null, bool Nothing = false);
+    sealed record Page(RadioButton Nav, FrameworkElement Body, string Title, string Lead, Button? Row = null, Func<State>? State = null, Action? Read = null, Action? Apply = null, Action? Undo = null, string UndoTip = "", bool NeedsClosed = true);
+    readonly Page[] _pages;
+    Page _page;
 
     public MainWindow(string? dataDir_, string? addons, string? user = null, string? kovaaks = null, string? trainer = null)
     {
@@ -60,21 +61,30 @@ public partial class MainWindow : Window
         else if (_s.Addons == null || !Directory.Exists(_s.Addons)) _s.Addons = Painter.DetectAddons();
         _testRun = dataDir_ != null;
         (_data, _user, _kovaaks) = (dataDir, user ?? DeadlockSettings.DetectUser(), kovaaks ?? Kovaaks.Detect());
-        NavKovaaks.Visibility = _kovaaks != null ? Visibility.Visible : Visibility.Collapsed;
-        foreach (var h in PresetHex)
+        _pages = new Page[]
         {
-            var b = new Button { Width = 34, Height = 34, Margin = new Thickness(0, 0, 8, 8), Padding = new Thickness(0), Background = Brush(h), ToolTip = h };
-            System.Windows.Automation.AutomationProperties.SetName(b, "Colour " + h);
-            b.Click += (_, _) => { Rgb.TryParse(h, out var c); SetColour(c); };
-            Presets.Children.Add(b);
-        }
-        Load(_s.Current);
-        RefreshSets();
-        NavHome.IsChecked = true;
-        Say("Pick a page on the left.");
-        Watch();
-        RefreshSoundCap();
-        SetUpTrainer(trainer);
+            new(NavHome, PageHome, "Your Deadlock", "What LockTune has set up in your game right now.", Read: ReadHome),
+            new(NavColour, PageColour, "Hero colours", "Pick one colour for everybody, or click a hero to give them their own. Ctrl+click picks several.", GoColour, ColourState, ReadColours, ApplyColours, UndoColours, "Takes the colours out of the game. Your colours stay saved here.", false),
+            new(NavView, PageView, "Stretched view", "Makes heroes look wider, so they're easier to hit.", GoView, ViewState, ReadView, ApplyView, UndoView, "Puts back the view and window settings you had before LockTune"),
+            new(NavFps, PageFps, "Max FPS", "Makes Deadlock lighter to run. In our test: 282 to 339 FPS with a Ryzen 5 7600X and an RTX 4070 SUPER. Yours will be different.", GoFps, FpsState, ReadFps, ApplyFps, UndoFps, "Puts back the settings you had before LockTune"),
+            new(NavKovaaks, PageKovaaks, "KovaaK's import", "Aim in Deadlock with the same settings you train with.", GoKovaaks, KovaaksState, ReadKovaaks, ApplyKovaaks, UndoKovaaks, "Puts back your old sensitivity and crosshair, and removes the hit sounds"),
+            new(NavSettings, PageSettings, "Settings", "Where Deadlock is, and how to undo everything.", Read: ReadSettings),
+        };
+        _page = _pages[0];
+        NavKovaaks.Visibility = GoKovaaks.Visibility = _kovaaks != null ? Visibility.Visible : Visibility.Collapsed;
+        SetUpColours(); SetUpTrainer(trainer);
+        _open = GameRunning(); ReadAll(); NavHome.IsChecked = true;
+        RestoreWindow(); RefreshSoundCap(); Watch();
+        _pulse.Tick += (_, _) => Beat(); _pulse.Start(); Beat();
+    }
+
+    static MainWindow() => EventManager.RegisterClassHandler(typeof(ScrollViewer), MouseWheelEvent, new MouseWheelEventHandler(Wheel));
+    /// <summary>When the list under the mouse can't scroll any further, the wheel scrolls the page around it.</summary>
+    static void Wheel(object s, MouseWheelEventArgs e)
+    {
+        var v = (ScrollViewer)s;
+        if (e.Handled || (e.Delta < 0 ? v.VerticalOffset < v.ScrollableHeight : v.VerticalOffset > 0) || System.Windows.Media.VisualTreeHelper.GetParent(v) is not UIElement around) return;
+        e.Handled = true; around.RaiseEvent(new MouseWheelEventArgs(e.MouseDevice, e.Timestamp, e.Delta) { RoutedEvent = MouseWheelEvent });
     }
 
     /// <summary>The app was called Hero Painter before 2.0: its colours, choices and undo logs are taken over once.</summary>
@@ -95,21 +105,6 @@ public partial class MainWindow : Window
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return old; } // keep using the old folder rather than lose the undo logs
     }
 
-    static SolidColorBrush Brush(string hex) { Rgb.TryParse(hex, out var c); return new SolidColorBrush(System.Windows.Media.Color.FromRgb(c.R, c.G, c.B)); }
-    void Say(string t) => Status.Text = t;
-    static string Plural(int n, string w) => n == 1 ? $"1 {w}" : $"{n:N0} {w}s";
-
-    void Load(ColourSet set)
-    {
-        _hero.Clear();
-        foreach (var (k, v) in set.Heroes) if (Heroes.All.Contains(k) && Rgb.TryParse(v, out var c)) _hero[k] = c;
-        (set.Glow > 0 ? LookFlat : LookNormal).IsChecked = true;
-        SetColour(Rgb.TryParse(set.Colour, out var m) ? m : new Rgb(0, 255, 0));
-        RefreshHeroes();
-    }
-
-    ColourSet Snapshot(string name) => new() { Name = name, Colour = _colour.Hex, Glow = Flat ? 1 : 0, Heroes = _hero.ToDictionary(x => x.Key, x => x.Value.Hex) };
-
     void Save()
     {
         _s.Current = Snapshot("");
@@ -118,193 +113,165 @@ public partial class MainWindow : Window
             Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
             File.WriteAllText(_file, JsonSerializer.Serialize(_s, new JsonSerializerOptions { WriteIndented = true }));
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Say("Couldn't save your settings: " + ex.Message); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Say(Tone.Bad, "Couldn't save your settings: " + ex.Message); }
     }
 
-    void SetColour(Rgb c, bool fromBox = false)
-    {
-        _colour = c;
-        Swatch.Background = Logo.Background = Brush(c.Hex);
-        if (!fromBox) { _syncing = true; HexBox.Text = c.Hex; _syncing = false; }
-        HexBox.ClearValue(BorderBrushProperty);
-        ApplyButton.IsEnabled = true; RefreshLook();
-        if (HeroList.Items.Count > 0) RefreshHeroes();
-    }
+    static bool Known(Exception ex) => ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException or JsonException; // a file or folder problem that can be explained
+    static SolidColorBrush Paint(Rgb c) { var b = new SolidColorBrush(Wpf(c)); b.Freeze(); return b; }
+    static System.Windows.Media.Color Wpf(Rgb c) => System.Windows.Media.Color.FromRgb(c.R, c.G, c.B);
+    Brush Res(string name) => (Brush)FindResource(name);
+    static string Plural(int n, string w) => n == 1 ? $"1 {w}" : $"{n:N0} {w}s";
+    bool Found => _s.Addons != null && Directory.Exists(Path.GetDirectoryName(_s.Addons)); // Deadlock's folder; addons itself is made when it's needed
+    string? AddonsNow => Directory.Exists(_s.Addons) ? _s.Addons : null;
 
-    void RefreshHeroes()
-    {
-        var sel = HeroList.SelectedItems.Cast<ListBoxItem>().Select(i => (string)i.Tag).ToHashSet();
-        var top = HeroList.Items.Count > 0 ? Find<ScrollViewer>(HeroList)?.VerticalOffset ?? 0 : 0;
-        HeroList.Items.Clear();
-        foreach (var h in Heroes.All)
-        {
-            bool own = _hero.TryGetValue(h, out var c);
-            var row = new DockPanel();
-            var sw = new Border { Width = 16, Height = 16, CornerRadius = new CornerRadius(3), BorderThickness = new Thickness(1), BorderBrush = (System.Windows.Media.Brush)FindResource("Line"), Background = Brush((own ? c : _colour).Hex), Margin = new Thickness(0, 0, 10, 0) };
-            var tag = new TextBlock { Text = own ? c.Hex : "Main colour", Foreground = (System.Windows.Media.Brush)FindResource(own ? "Accent" : "Dim") };
-            DockPanel.SetDock(tag, Dock.Right);
-            row.Children.Add(tag); row.Children.Add(sw); row.Children.Add(new TextBlock { Text = h });
-            var item = new ListBoxItem { Content = row, Tag = h, IsSelected = sel.Contains(h) };
-            System.Windows.Automation.AutomationProperties.SetName(item, $"{h}, {tag.Text}");
-            HeroList.Items.Add(item);
-        }
-        Find<ScrollViewer>(HeroList)?.ScrollToVerticalOffset(top);
-        HeroResetButton.IsEnabled = _hero.Count > 0;
-        HeroCount.Text = _hero.Count == 0 ? "All use the main colour" : $"{_hero.Count} with their own";
-    }
-
-    static T? Find<T>(DependencyObject o) where T : DependencyObject
-    {
-        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(o); i++)
-        {
-            var c = VisualTreeHelper.GetChild(o, i);
-            if ((c as T ?? Find<T>(c)) is T t) return t;
-        }
-        return null;
-    }
-
-    void RefreshSets()
-    {
-        Sets.Items.Clear();
-        foreach (var s in _s.Sets)
-        {
-            var row = new StackPanel { Orientation = Orientation.Horizontal };
-            row.Children.Add(new Border { Width = 16, Height = 16, CornerRadius = new CornerRadius(3), Background = Brush(s.Colour), Margin = new Thickness(0, 0, 10, 0) });
-            row.Children.Add(new TextBlock { Text = s.Name + (s.Heroes.Count > 0 ? $"  (+{s.Heroes.Count})" : "") });
-            Sets.Items.Add(new ListBoxItem { Content = row, Tag = s });
-        }
-    }
-
-    void RefreshHome()
-    {
-        bool ok = _s.Addons != null && Directory.Exists(_s.Addons);
-        FolderBox.Text = _s.Addons ?? "Not found yet";
-        SideStatus.Text = ok ? "Addons folder found" : "Addons folder not found";
-        var ours = ok ? Painter.FindOurs(_s.Addons!) : null;
-        InstalledSwatch.Background = ours != null && ours.Colour != "" ? Brush(ours.Colour) : System.Windows.Media.Brushes.Transparent;
-        InstalledText.Text = ours != null ? $"Main colour {ours.Colour}{(ours.Glow ? ", glowing" : ours.Flat ? ", KovaaK's look" : "")}\nInstalled as {Path.GetFileName(ours.File)}" : "Heroes have their normal colours";
-        var fps = Fps();
-        HomeMore.Text = $"Stretched view: {(Size(_s.Stretch) is var (w, h) ? $"{w} × {h}" : "off")}\nHit sounds from KovaaK's: {(ok && Painter.FindOurs(_s.Addons!, Painter.SoundMarker) != null ? "on" : "off")}\nFPS settings: {(fps.Found ? $"{fps.On().Count + (SoundCap.Installed(_s.Addons) ? 1 : 0)} of {FpsSettings.All.Length} on" : "not found yet")}";
-        RemoveButton.IsEnabled = NormalButton.IsEnabled = ours != null;
-        bool off = ok && Painter.ModsEnabled(_s.Addons!) == false;
-        ModsWarning.Visibility = off ? Visibility.Visible : Visibility.Collapsed;
-        ModsWarning.Text = "Deadlock isn't set up to load mods right now. Start it with your mod manager's modded launch.";
-    }
+    // ---- Pages, lamps and the bar
 
     void Nav_Checked(object sender, RoutedEventArgs e)
     {
-        PageHome.Visibility = NavHome.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-        PageColour.Visibility = NavColour.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-        PageKovaaks.Visibility = NavKovaaks.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-        ApplyButton.Visibility = NavColour.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-        NormalButton.Visibility = ApplyButton.Visibility;
-        PageFps.Visibility = NavFps.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-        if (NavFps.IsChecked == true) ReadFps();
-        PageView.Visibility = NavView.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-        if (NavView.IsChecked == true) ReadView();
-        if (NavKovaaks.IsChecked == true) ReadKovaaks();
-        PageFolder.Visibility = NavFolder.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        if (_pages == null || _pages.FirstOrDefault(p => p.Nav == sender) is not { } page) return;
+        _page = page;
+        foreach (var p in _pages) p.Body.Visibility = p == page ? Visibility.Visible : Visibility.Collapsed;
+        (PageTitle.Text, PageLead.Text) = (page.Title, page.Lead);
+        ReadAgain.Visibility = page.Nav == NavKovaaks ? Visibility.Visible : Visibility.Collapsed;
+        Bar.Visibility = page.State != null ? Visibility.Visible : Visibility.Collapsed;
+        UndoButton.ToolTip = page.UndoTip;
+        ReadAll(page);
+        if (IsLoaded && Ui.Fast.TimeSpan > TimeSpan.Zero) page.Body.BeginAnimation(OpacityProperty, new DoubleAnimation(.35, 1, Ui.Fast));
+    }
+    void Go_Click(object s, RoutedEventArgs e) => _pages.First(p => p.Row == s).Nav.IsChecked = true;
+    void GoSettings_Click(object s, RoutedEventArgs e) => NavSettings.IsChecked = true;
+
+    /// <summary>Reads what is in the game now. Choices that aren't applied yet stay as they are.</summary>
+    void ReadAll(Page? only = null)
+    {
+        if (_busy == null) // files that are being written right now are read when that's done
+            try
+            {
+                _modsOn = Found ? Painter.ModsEnabled(_s.Addons!) : null;
+                foreach (var p in _pages.Where(p => only != null ? p == only : p.State != null && p.Nav.Visibility == Visibility.Visible)) p.Read!();
+                if (_kovaaks == null) ReadImport(); // the drawings show Deadlock's crosshair either way
+                if (only == null && _page.State == null) _page.Read!();
+                _readSorry = null;
+            }
+            catch (Exception ex) when (Known(ex)) { if (_readSorry != ex.Message) Say(Tone.Bad, "Couldn't read Deadlock's files: " + ex.Message); _readSorry = ex.Message; }
+        RefreshBar();
+    }
+    bool? _modsOn;      // Deadlock is set up to load mods; null when that can't be seen
+    string? _readSorry; // said once, not every time the window comes to the front
+
+    /// <summary>Shows for every page whether it's in the game, and for this page what its buttons would do.</summary>
+    void RefreshBar()
+    {
+        foreach (var p in _pages.Where(p => p.State != null))
+        {
+            var s = p.State!(); Ui.SetLamp(p.Nav, s.Lamp); Ui.SetLamp(p.Row!, s.Lamp); Ui.SetMore(p.Row!, s.Now);
+            System.Windows.Automation.AutomationProperties.SetHelpText(p.Nav, Words(s.Lamp));
+            if (p != _page) continue;
+            var why = !Found ? "Choose Deadlock's folder first." : s.Blocked ?? (_open && p.NeedsClosed ? "Close Deadlock to change this. It saves its own settings when it closes." : null);
+            Ui.SetLamp(BarLamp, s.Lamp); BarText.Text = Words(s.Lamp);
+            BarMore.Text = why ?? (s.Lamp == Lamp.Changed ? "In your game now: " + char.ToLowerInvariant(s.Now[0]) + s.Now[1..] : s.Now); BarMore.Foreground = Res(why != null ? "Accent" : "Dim");
+            ApplyButton.Content = !Found ? "Choose folder" : _busy ?? "Apply to game";
+            ApplyButton.IsEnabled = !Found || why == null && s.Lamp != Lamp.On && !s.Nothing && _busy == null;
+            UndoButton.IsEnabled = Found && s.CanUndo && _busy == null && !(_open && p.NeedsClosed);
+        }
         RefreshHome();
     }
+    static string Words(Lamp l) => l switch { Lamp.On => "In your game", Lamp.Changed => "Not applied yet", _ => "Not in your game" };
 
-    void GoColour_Click(object s, RoutedEventArgs e) => NavColour.IsChecked = true;
-
-    static bool AskColour(Rgb start, out Rgb c)
+    string? _busy; // what the Apply button says while it works
+    void Apply_Click(object s, RoutedEventArgs e) { if (Found) Try(_page.Apply!, "Couldn't change the game: "); else NavSettings.IsChecked = true; }
+    void Undo_Click(object s, RoutedEventArgs e) => Try(_page.Undo!, "Couldn't undo: ");
+    void Try(Action a, string sorry)
     {
-        using var d = new System.Windows.Forms.ColorDialog { FullOpen = true, Color = System.Drawing.Color.FromArgb(start.R, start.G, start.B) };
-        bool ok = d.ShowDialog() == System.Windows.Forms.DialogResult.OK;
-        c = new Rgb(d.Color.R, d.Color.G, d.Color.B);
-        return ok;
+        if (_page.NeedsClosed && GameRunning()) { Say(Tone.Warn, "Close Deadlock first. It saves its own settings when it closes."); return; }
+        try { a(); } catch (Exception ex) when (Known(ex)) { Say(Tone.Bad, sorry + ex.Message); }
+        ReadAll();
     }
 
-    void Pick_Click(object s, RoutedEventArgs e) { if (AskColour(_colour, out var c)) SetColour(c); }
-    void Random_Click(object s, RoutedEventArgs e) { var b = new byte[3]; Random.Shared.NextBytes(b); SetColour(new Rgb(b[0], b[1], b[2])); }
+    // ---- Messages
 
-    void Hex_Changed(object s, TextChangedEventArgs e)
+    enum Tone { Good, Info, Warn, Bad }
+    Action? _noteAction;
+    readonly DispatcherTimer _noteTimer = new() { Interval = TimeSpan.FromSeconds(9) };
+
+    /// <summary>One message above the bar. Good news goes away by itself, a problem stays until it's read.</summary>
+    void Say(Tone tone, string text, string? button = null, Action? action = null)
     {
-        if (_syncing) return;
-        if (Rgb.TryParse(HexBox.Text, out var c)) SetColour(c, true);
-        else { HexBox.BorderBrush = System.Windows.Media.Brushes.IndianRed; ApplyButton.IsEnabled = false; }
+        (NoteIcon.Text, NoteIcon.Foreground) = tone switch { Tone.Good => ("\uE73E", Res("On")), Tone.Info => ("\uE946", Res("Dim")), Tone.Warn => ("\uE7BA", Res("Accent")), _ => ("\uEA39", Res("Bad")) };
+        NoteText.Text = text; NoteButton.Content = button; _noteAction = action; NoteButton.Visibility = action != null ? Visibility.Visible : Visibility.Collapsed;
+        Note.Visibility = Visibility.Visible;
+        if (IsLoaded && Ui.Fast.TimeSpan > TimeSpan.Zero) Note.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, Ui.Fast));
+        _noteTimer.Stop(); _noteTimer.Tick -= NoteDone; _noteTimer.Tick += NoteDone;
+        if (tone is Tone.Good or Tone.Info) _noteTimer.Start();
+        UIElementAutomationPeer.CreatePeerForElement(NoteText)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+    }
+    void NoteDone(object? s, EventArgs e) { if (!Note.IsMouseOver && !Note.IsKeyboardFocusWithin) Quiet(); } // not while somebody is about to press its button
+    void Quiet() { _noteTimer.Stop(); Note.Visibility = Visibility.Collapsed; _noteAction = null; }
+    void NoteClose_Click(object s, RoutedEventArgs e) => Quiet();
+    void NoteButton_Click(object s, RoutedEventArgs e) { var a = _noteAction; Quiet(); a?.Invoke(); }
+
+    // ---- Deadlock itself
+
+    readonly DispatcherTimer _pulse = new() { Interval = TimeSpan.FromSeconds(1) };
+    bool _open; // Deadlock is running
+    static bool GameRunning()
+    {
+        var all = Process.GetProcessesByName(TrainerGame); foreach (var p in all) p.Dispose();
+        return all.Length > 0;
     }
 
-    List<string> Selected() => HeroList.SelectedItems.Cast<ListBoxItem>().Select(i => (string)i.Tag).ToList();
-
-    void HeroPick_Click(object s, RoutedEventArgs e)
+    void Beat()
     {
-        var sel = Selected();
-        if (sel.Count == 0) { Say("Select a hero first."); return; }
-        if (!AskColour(_hero.TryGetValue(sel[0], out var cur) ? cur : _colour, out var c)) return;
-        foreach (var h in sel) _hero[h] = c;
-        RefreshHeroes();
+        bool open = GameRunning();
+        if (open != _open) { _open = open; if (!open) ReadAll(); else RefreshBar(); } // Deadlock saves its settings when it closes
+        Tick(open); if (_trainer != null) RefreshTrainer(open);
+        Ui.SetLamp(GameLamp, open ? Lamp.On : Lamp.Off);
+        if (GameText.Text != (open ? "Deadlock is open" : "Deadlock is closed")) GameText.Text = open ? "Deadlock is open" : "Deadlock is closed";
+        StartGame.IsEnabled = !open && Found && _trainerStart == null;
     }
-    void HeroClear_Click(object s, RoutedEventArgs e) { foreach (var h in Selected()) _hero.Remove(h); RefreshHeroes(); }
-    void HeroReset_Click(object s, RoutedEventArgs e) { _hero.Clear(); RefreshHeroes(); }
 
-    void SaveSet_Click(object s, RoutedEventArgs e)
+    void StartGame_Click(object s, RoutedEventArgs e)
     {
-        var name = SetName.Text.Trim();
-        if (name == "") { Say("Type a name for the set first."); return; }
-        int i = _s.Sets.FindIndex(x => x.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-        if (i >= 0) _s.Sets[i] = Snapshot(name); else _s.Sets.Add(Snapshot(name));
-        SetName.Clear(); RefreshSets(); Save();
-        Say(i >= 0 ? $"Updated \"{name}\"." : $"Saved \"{name}\".");
-    }
-    void UseSet_Click(object s, RoutedEventArgs e) { if (Sets.SelectedItem is ListBoxItem { Tag: ColourSet x }) { Load(x); Say($"Loaded \"{x.Name}\". Press Apply to game to use it."); } }
-    void DeleteSet_Click(object s, RoutedEventArgs e) { if (Sets.SelectedItem is ListBoxItem { Tag: ColourSet x }) { _s.Sets.Remove(x); RefreshSets(); Save(); Say($"Deleted \"{x.Name}\"."); } }
-
-    void Browse_Click(object s, RoutedEventArgs e)
-    {
-        using var d = new System.Windows.Forms.FolderBrowserDialog { Description = "Choose Deadlock's addons folder (game\\citadel\\addons)", UseDescriptionForTitle = true, SelectedPath = _s.Addons ?? "" };
-        if (d.ShowDialog() != System.Windows.Forms.DialogResult.OK) return;
-        _s.Addons = d.SelectedPath; Save(); RefreshHome();
-        Say(File.Exists(Path.Combine(d.SelectedPath, "..", "gameinfo.gi")) ? "Folder saved." : "Folder saved, but it doesn't look like Deadlock's addons folder.");
-    }
-    void Detect_Click(object s, RoutedEventArgs e)
-    {
-        if (Painter.DetectAddons() is string a) { _s.Addons = a; Save(); Say("Found Deadlock."); } else Say("Couldn't find Deadlock. Use Browse to choose the folder.");
-        RefreshHome();
-    }
-    void OpenFolder_Click(object s, RoutedEventArgs e) { if (Directory.Exists(_s.Addons)) Process.Start(new ProcessStartInfo(_s.Addons!) { UseShellExecute = true }); }
-
-    static bool GameRunning() => !_testRun && Process.GetProcessesByName("deadlock").Length > 0;
-
-    async void Apply_Click(object s, RoutedEventArgs e)
-    {
-        if (_s.Addons == null || !Directory.Exists(Path.GetDirectoryName(_s.Addons))) { NavFolder.IsChecked = true; Say("Choose Deadlock's addons folder first."); return; }
-        var fps = Fps(); bool flat = Flat, bloom = fps.Found && Glowing(); // colours from 2.4 may have turned bloom on: put it back
-        if (bloom && GameRunning()) { Say("Close Deadlock first. This turns the old glow off in the video settings, and the game saves its own when it closes."); return; }
-        ApplyButton.IsEnabled = false; Say("Painting…");
-        var (dir, colour, per) = (_s.Addons, _colour, new Dictionary<string, Rgb>(_hero));
+        if (_testRun) { Say(Tone.Info, "This is a test run, so Deadlock isn't started."); return; }
         try
         {
-            Directory.CreateDirectory(dir);
-            var r = await Task.Run(() => Painter.Apply(dir, colour, per, flat));
-            if (bloom) fps.SetGlow(false);
-            Save();
-            Say($"Applied {colour.Hex}{(per.Count > 0 ? $" and {Plural(per.Count, "hero colour")}" : "")}{(flat ? " with the KovaaK's look" : "")}: wrote {Path.GetFileName(r.File)}. " +
-                (GameRunning() ? "Restart Deadlock to see it." : "Start Deadlock to see it.") +
-                (r.Overrides.Count > 0 ? $" Note: {string.Join(", ", r.Overrides)} loads first and changes some of the same files, so those parts keep that mod's look." : ""));
+            Process.Start(new ProcessStartInfo("steam://rungameid/1422450") { UseShellExecute = true });
+            Say(Tone.Info, "Steam is starting Deadlock." + (Size(_s.Stretch) != null ? " Keep LockTune open while you play." : ""));
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
-        {
-            Say(GameRunning() ? "Deadlock is using the old pack. Close the game and apply again." : "Couldn't write the pack: " + ex.Message);
-        }
-        finally { ApplyButton.IsEnabled = true; RefreshHome(); }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException) { Say(Tone.Bad, "Couldn't start Steam: " + ex.Message); }
     }
 
-    void Remove_Click(object s, RoutedEventArgs e)
+    // ---- The window
+
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int what, ref int value, int size);
+    protected override void OnSourceInitialized(EventArgs e)
     {
-        if (_s.Addons == null || Painter.FindOurs(_s.Addons) is not { } p) return;
-        if (p.Glow && GameRunning()) { Say("Close Deadlock first, then remove the colours."); return; }
-        if (MessageBox.Show(this, $"Remove {Path.GetFileName(p.File)}? Heroes go back to normal. Your colours stay saved here.", "LockTune", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
-        RemoveColours(p);
-    }
-    void RemoveColours(PackInfo p)
-    {
-        try { File.Delete(p.File); if (p.Glow && Fps() is { Found: true } f) f.SetGlow(false); Say("Removed. Heroes are back to normal the next time Deadlock starts."); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Say(GameRunning() ? "Deadlock is using the pack. Close the game and try again." : "Couldn't remove it: " + ex.Message); }
-        RefreshHome();
+        base.OnSourceInitialized(e);
+        var h = new System.Windows.Interop.WindowInteropHelper(this).Handle; int dark = 1, side = 0x16120F; // the menu's colour, as blue green red
+        DwmSetWindowAttribute(h, 20, ref dark, 4); DwmSetWindowAttribute(h, 35, ref side, 4); // older Windows ignores what it doesn't know
     }
 
-    protected override void OnClosed(EventArgs e) { Unswitch(); Save(); base.OnClosed(e); }
+    void RestoreWindow()
+    {
+        if (_s.Window is not { Length: 5 } w || w.Any(x => !double.IsFinite(x))) return;
+        (Width, Height) = (Math.Max(MinWidth, w[2]), Math.Max(MinHeight, w[3]));
+        var screen = new Rect(SystemParameters.VirtualScreenLeft, SystemParameters.VirtualScreenTop, SystemParameters.VirtualScreenWidth, SystemParameters.VirtualScreenHeight);
+        if (screen.Contains(new Rect(w[0] + 40, w[1], 200, 40))) { WindowStartupLocation = WindowStartupLocation.Manual; (Left, Top) = (w[0], w[1]); } // its title bar can still be reached
+        if (w[4] == 1) WindowState = WindowState.Maximized;
+    }
+
+    protected override void OnPreviewKeyDown(KeyEventArgs e)
+    {
+        if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control) { NavColour.IsChecked = true; SearchBox.Focus(); SearchBox.SelectAll(); e.Handled = true; }
+        base.OnPreviewKeyDown(e);
+    }
+
+    protected override void OnActivated(EventArgs e) { base.OnActivated(e); if (IsLoaded) ReadAll(); } // something else may have changed the files
+
+    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    {
+        base.OnClosing(e); // a closed window doesn't know its place anymore
+        if (RestoreBounds is { IsEmpty: false } b) _s.Window = new[] { b.Left, b.Top, b.Width, b.Height, WindowState == WindowState.Maximized ? 1 : 0 };
+    }
+    protected override void OnClosed(EventArgs e) { _pulse.Stop(); Unswitch(); Save(); base.OnClosed(e); }
 }

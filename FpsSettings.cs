@@ -35,7 +35,7 @@ public sealed class FpsSettings
         new("clutter", "No grass or clutter", "Removes grass and small props on the ground.", true, false, ("r_grass_quality", "0"), ("sc_clutter_enable", "false")),
         new("effects", "Lighter effects", "Uses simpler particles when a fight gets heavy, and no splashes or menu blur.", true, false,
             ("cl_particle_fallback_base", "5"), ("cl_particle_fallback_multiplier", "10"), ("cl_show_splashes", "0"), ("panorama_disable_blur", "true")),
-        new(Sound, "Fewer sound updates", "Playing sounds update about 60 times a second instead of every frame. New sounds still start right away.", true, false),
+        new(Sound, "Fewer sound updates", "Sounds update 60 times a second, not every frame. New ones still start right away.", true, false),
         new("ragdolls", "No ragdolls", "Bodies don't fall around after a kill.", true, true, ("cl_ragdoll_limit", "0")),
         new("cloth", "No cloth movement", "Coats and capes stay stiff. The biggest gain in our test: about 4%.", true, false, ("cloth_update", "false")),
         new("lines", "No lines on health bars", "Hides the small lines that mark every 250 health.", false, false, ("citadel_unit_status_breakpoint_line_small_amt", "1000000")),

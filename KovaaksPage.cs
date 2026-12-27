@@ -1,16 +1,15 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Media;
-using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media;
-using System.Windows.Shapes;
 using Button = System.Windows.Controls.Button;
+using CheckBox = System.Windows.Controls.CheckBox;
 using Path = System.IO.Path;
-using Rectangle = System.Windows.Shapes.Rectangle;
 
 namespace HeroPainter;
 
@@ -19,124 +18,140 @@ public partial class MainWindow
     readonly string _data; readonly string? _user, _kovaaks;
     KovaaksSettings? _k;
     SoundPlayer? _player;
+    PackInfo? _soundPack; // the hit sounds in the game now
+    bool _importTouched, _volumeTouched;
+    string? _kovaaksSorry; // why KovaaK's settings couldn't be read
+    (bool Found, (bool Sens, bool Cross) Mine, (bool Sens, bool Cross) Same, double? SensNow) _import;
 
     DeadlockSettings Game() => new(_user, _s.Addons, _data);
 
-    void ReadKovaaks_Click(object s, RoutedEventArgs e) { ReadKovaaks(); if (_k != null) Say("Read your KovaaK's settings again."); }
+    /// <summary>The three parts. Mine: LockTune put it in the game. Same: the game has it just like KovaaK's.</summary>
+    (CheckBox Switch, string Name, bool Mine, bool Same)[] Parts()
+    {
+        // Packs from before 3.0 don't say which sounds they hold.
+        bool sounds = _soundPack != null && _k != null && (_soundPack.Text.Contains("sounds=") ? _soundPack.Text.EndsWith(Kovaaks.SoundText(_k, Volume.Value / 100)) : !_volumeTouched);
+        return new[] { (UseSens, "sensitivity", _import.Mine.Sens, _import.Same.Sens), (UseCross, "crosshair", _import.Mine.Cross, _import.Same.Cross), (UseSounds, "hit sounds", _soundPack != null, sounds) };
+    }
+
+    void ReadKovaaks_Click(object s, RoutedEventArgs e)
+    {
+        _importTouched = _volumeTouched = false; ReadAll();
+        if (_kovaaksSorry == null) Say(Tone.Good, "Read your KovaaK's settings again."); else Say(Tone.Bad, _kovaaksSorry);
+    }
 
     void ReadKovaaks()
     {
-        try { _k = Kovaaks.Read(_kovaaks!); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { _k = null; Say("Couldn't read KovaaK's settings: " + ex.Message); }
-        void Tick(System.Windows.Controls.CheckBox b, bool ok) { b.IsEnabled = ok; b.IsChecked = ok; }
-        Tick(UseSens, _k?.Sens != null); Tick(UseCross, _k?.Crosshair != null); Tick(UseSounds, _k?.HasSounds == true);
-        SensText.Text = _k?.Sens is double v
-            ? $"KovaaK's: {_k.SensX:0.#####} on the {_k.SensScale} scale. In Deadlock: {v:0.#####}." + (Math.Abs(_k.YScale - 1) > 0.0005 ? $" Vertical is {_k.YScale:0.###} times that." : "")
-            : "Nothing to import.";
-        CrossPreview.Children.Clear();
+        try { _k = Kovaaks.Read(_kovaaks!); _kovaaksSorry = null; }
+        catch (Exception ex) when (Known(ex)) { _k = null; _kovaaksSorry = "Couldn't read KovaaK's settings: " + ex.Message; }
+        ReadImport();
+        _syncing = true;
+        if (!_volumeTouched && Regex.Match(_soundPack?.Text ?? "", @"^volume=(\d+)$", RegexOptions.Multiline) is { Success: true } m) Volume.Value = double.Parse(m.Groups[1].Value);
+        var parts = Parts(); bool before = parts.Any(p => p.Mine); // the switches show what came over before, or everything the first time
+        foreach (var (p, ok) in parts.Zip(new[] { _k?.Sens != null, _k?.Crosshair != null, _k?.HasSounds == true }))
+        {
+            p.Switch.IsEnabled = ok;
+            if (!ok) p.Switch.IsChecked = false; else if (!_importTouched) p.Switch.IsChecked = !before || p.Mine || p.Same;
+        }
+        _syncing = false;
+
+        SensValue.Text = _k?.Sens is double v ? $"{v:0.#####}" : "–";
+        SensText.Text = _k?.Sens == null ? "KovaaK's has no sensitivity that can be used." : (_k.SensScale == "Deadlock" ? "The same number as in KovaaK's." : $"From {_k.SensX:0.#####} on KovaaK's {_k.SensScale} scale.") +
+            (Math.Abs(_k.YScale - 1) > 0.0005 ? $" Vertical is {_k.YScale:0.###} times that." : "") + (!_import.Same.Sens && _import.SensNow is double now ? $" Deadlock has {now:0.#####} now." : "");
+        CrossPreview.Cross = _k?.Crosshair;
         if (_k?.Crosshair is { } c)
         {
             var size = c.DotSize > 0 ? $"{c.DotSize} px dot" : "";
             var lines = c.Kind == "dot" ? "" : $"lines {c.Width} px wide and {c.Height} px long, gap {c.Gap} px";
-            CrossText.Text = $"{_k.CrosshairFile}\n" + string.Join(", ", new[] { size, lines, c.Fill.Hex }.Where(x => x != "")) + (c.DotBorder + c.LineBorder > 0 ? ", black border" : "") +
+            CrossText.Text = $"{Path.GetFileNameWithoutExtension(_k.CrosshairFile)}\n" + string.Join(", ", new[] { size, lines, c.Fill.Hex }.Where(x => x != "")) + (c.DotBorder + c.LineBorder > 0 ? ", black border" : "") +
                 (c.Exact ? "" : "\nDeadlock can only draw a dot and four lines, so this shape becomes a dot.");
-            DrawCrosshair(c);
         }
-        else CrossText.Text = "Nothing to import.";
+        else CrossText.Text = "KovaaK's has no crosshair that can be used.";
         SoundRows.Children.Clear();
         foreach (var (name, files) in new[] { ("Body", _k?.Body), ("Head", _k?.Head), ("Kill", _k?.Kill) })
         {
-            var row = new DockPanel { Margin = new Thickness(0, 4, 0, 0) };
-            bool has = files?.Length > 0;
-            var play = new Button { Content = "Play", Padding = new Thickness(12, 3, 12, 3), IsEnabled = has };
+            var row = new DockPanel { Margin = new Thickness(0, 6, 0, 0) }; bool has = files?.Length > 0;
+            var play = new Button { Padding = new Thickness(10, 9, 10, 9), IsEnabled = has, ToolTip = $"Play the {name.ToLowerInvariant()} sound" }; Ui.SetIcon(play, "\uE768");
             System.Windows.Automation.AutomationProperties.SetName(play, $"Play {name.ToLowerInvariant()} sound");
             if (has) play.Click += (_, _) => Play(files![0]);
-            DockPanel.SetDock(play, Dock.Right);
             row.Children.Add(play);
-            row.Children.Add(new TextBlock { Text = name, Width = 54, VerticalAlignment = VerticalAlignment.Center });
+            row.Children.Add(new TextBlock { Text = name, Width = 46, FontWeight = FontWeights.SemiBold, Margin = new Thickness(14, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
             row.Children.Add(new TextBlock { Text = has ? string.Join(", ", files!.Select(Path.GetFileNameWithoutExtension)) : "Not set, so Deadlock's own sound stays", Style = (Style)FindResource("DimText"), VerticalAlignment = VerticalAlignment.Center });
             SoundRows.Children.Add(row);
         }
-        KovaaksProblems.Text = string.Join("\n", _k?.Problems ?? new());
-        KovaaksProblems.Visibility = KovaaksProblems.Text == "" ? Visibility.Collapsed : Visibility.Visible;
-        RefreshImport();
+        KovaaksProblemText.Text = _kovaaksSorry ?? string.Join("\n", _k?.Problems ?? new());
+        KovaaksProblems.Visibility = KovaaksProblemText.Text == "" ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    void RefreshImport()
+    /// <summary>What Deadlock has now, compared with KovaaK's.</summary>
+    void ReadImport()
     {
-        ImportButton.IsEnabled = _k != null && (UseSens.IsEnabled || UseCross.IsEnabled || UseSounds.IsEnabled);
-        UndoImportButton.IsEnabled = Game().CanUndo || (_s.Addons != null && Directory.Exists(_s.Addons) && Painter.FindOurs(_s.Addons, Painter.SoundMarker) != null);
+        var g = Game(); _soundPack = AddonsNow is string a ? Painter.FindOurs(a, Painter.SoundMarker) : null;
+        var now = g.Now(); _cross = now.Crosshair;
+        _import = (g.Found, g.Mine, (_k?.Sens != null && g.Found && g.Same(_k, true, false), _k?.Crosshair != null && g.Found && g.Same(_k, false, true)), now.Sens);
     }
 
-    void DrawCrosshair(Reticle c)
+    void Import_Changed(object s, RoutedEventArgs e) { if (_syncing) return; _importTouched = true; RefreshBar(); }
+
+    static string List(IEnumerable<string> names) { var l = names.ToList(); var t = l.Count < 2 ? string.Concat(l) : string.Join(", ", l.SkipLast(1)) + " and " + l[^1]; return char.ToUpperInvariant(t[0]) + t[1..]; }
+
+    State KovaaksState()
     {
-        const double z = 3, mid = 36;
-        void Add(Shape s, double w, double h, double x, double y, Rgb col) { s.Width = w * z; s.Height = h * z; s.Fill = Brush(col.Hex); Canvas.SetLeft(s, mid + x * z); Canvas.SetTop(s, mid + y * z); CrossPreview.Children.Add(s); }
-        if (c.Kind != "dot")
-            for (int pass = c.LineBorder > 0 ? 0 : 1; pass < 2; pass++)
-                for (int a = 0; a < 4; a++)
-                {
-                    double b = pass == 0 ? c.LineBorder : 0, along = a % 2 == 0 ? c.Gap - b : -c.Gap - c.Height - b, across = -c.Width / 2.0 - b, l = c.Height + 2 * b, t = c.Width + 2 * b;
-                    if (a < 2) Add(new Rectangle(), l, t, along, across, pass == 0 ? c.Border : c.Fill); else Add(new Rectangle(), t, l, across, along, pass == 0 ? c.Border : c.Fill);
-                }
-        if (c.DotSize > 0)
-        {
-            double o = c.DotSize + 2 * c.DotBorder;
-            if (c.DotBorder > 0) Add(new Ellipse(), o, o, -o / 2, -o / 2, c.Border);
-            Add(new Ellipse(), c.DotSize, c.DotSize, -c.DotSize / 2.0, -c.DotSize / 2.0, c.Fill);
-        }
+        var parts = Parts(); bool undo = parts.Any(p => p.Mine); int same = parts.Count(p => p.Same);
+        var now = same == 0 ? "Nothing from KovaaK's" : List(parts.Where(p => p.Same).Select(p => p.Name)) + (undo ? " from KovaaK's" : (same > 1 || parts[2].Same ? " are" : " is") + " already the same");
+        if (undo && same == 3) now = "Everything from KovaaK's";
+        if (_k == null || parts.All(p => !p.Switch.IsEnabled)) return new(undo ? Lamp.On : Lamp.Off, now, undo, "KovaaK's has nothing saved that can be imported.");
+        if (Found && !_import.Found && UseSounds.IsChecked != true) return new(Lamp.Off, now, undo, "Couldn't find Deadlock's settings. Start the game once first.");
+        if (!parts.Any(p => p.Mine || p.Switch.IsChecked == true)) return new(Lamp.Off, now, false, Nothing: true);
+        bool done = parts.All(p => !p.Switch.IsEnabled || (p.Switch.IsChecked == true ? p.Same : !p.Mine));
+        return new(done ? Lamp.On : undo || _importTouched ? Lamp.Changed : Lamp.Off, now, undo);
     }
 
-    void Volume_Changed(object s, RoutedPropertyChangedEventArgs<double> e) { if (VolumeText != null) VolumeText.Text = $"{Volume.Value:0}%"; }
+    void Volume_Changed(object s, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (VolumeText == null) return;
+        VolumeText.Text = $"{Volume.Value:0}%"; if (!_syncing && _k != null) { _importTouched = _volumeTouched = true; RefreshBar(); }
+    }
 
     void Play(string file)
     {
         try { _player?.Stop(); _player = new SoundPlayer(new MemoryStream(Kovaaks.Preview(file, Volume.Value / 100))); _player.Play(); }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException) { Say("Couldn't play that sound: " + ex.Message); }
+        catch (Exception ex) when (Known(ex)) { Say(Tone.Bad, "Couldn't play that sound: " + ex.Message); }
     }
 
-    async void Import_Click(object s, RoutedEventArgs e)
+    /// <summary>Brings over the parts that are on, and puts back the ones that were turned off.</summary>
+    async void ApplyKovaaks()
     {
         if (_k is not { } k) return;
-        bool sens = UseSens.IsChecked == true, cross = UseCross.IsChecked == true, sounds = UseSounds.IsChecked == true;
-        if (!sens && !cross && !sounds) { Say("Tick something to import first."); return; }
-        if (GameRunning()) { Say("Close Deadlock first. It saves its own settings when it closes, which would undo the import."); return; }
-        var game = Game();
-        if ((sens || cross) && !game.Found) { Say("Couldn't find Deadlock's settings. Start the game once, close it, then try again."); return; }
-        if (sounds && (_s.Addons == null || !Directory.Exists(Path.GetDirectoryName(_s.Addons)))) { NavFolder.IsChecked = true; Say("Choose Deadlock's addons folder first."); return; }
-        ImportButton.IsEnabled = false; Say("Importing…");
+        var parts = Parts(); var game = Game();
+        bool[] on = parts.Select(p => p.Switch.IsChecked == true).ToArray(), off = parts.Select(p => p.Mine && p.Switch.IsEnabled && p.Switch.IsChecked != true).ToArray();
+        if ((on[0] || on[1]) && !game.Found) { Say(Tone.Warn, "Couldn't find Deadlock's settings. Start the game once, close it, then try again."); return; }
+        _busy = "Importing…"; RefreshBar();
         try
         {
-            string msg = "";
-            if (sens || cross)
-            {
-                int n = game.Import(k, sens, cross);
-                var what = sens && cross ? "Sensitivity and crosshair" : sens ? "Sensitivity" : "Crosshair";
-                msg = n > 0 ? what + " imported. " : what + (sens && cross ? " already match. " : " already matches. ");
-            }
-            if (sounds)
+            if (off[0] || off[1]) game.Undo(off[0], off[1]);
+            if (off[2]) File.Delete(_soundPack!.File);
+            if (on[0] || on[1]) game.Import(k, on[0], on[1]);
+            string note = "";
+            if (on[2])
             {
                 var (dir, vol) = (_s.Addons!, Volume.Value / 100);
                 Directory.CreateDirectory(dir);
                 var r = await Task.Run(() => Kovaaks.ApplySounds(dir, k, vol));
-                msg += $"Hit sounds written to {Path.GetFileName(r.File)}. " + (r.Overrides.Count > 0 ? $"Note: {string.Join(", ", r.Overrides)} loads first and changes some of the same sounds. " : "");
+                if (r.Overrides.Count > 0) note = $" {string.Join(", ", r.Overrides)} loads first and changes some of the same sounds.";
             }
-            Say(msg + "Start Deadlock to use it.");
+            _importTouched = _volumeTouched = false;
+            var gone = parts.Where((_, i) => off[i]).Select(p => p.Name).ToList();
+            if (gone.Count > 0 && parts.Where((p, i) => on[i] && !p.Same).Count() == 0) Say(Tone.Good, $"{List(gone)} {(gone.Count > 1 || off[2] ? "are" : "is")} back to normal.");
+            else Say(note == "" ? Tone.Good : Tone.Warn, "Imported. Start Deadlock to use it." + note);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or JsonException) { Say("Import stopped: " + ex.Message); }
-        finally { RefreshImport(); }
+        catch (Exception ex) when (Known(ex)) { Say(Tone.Bad, "The import stopped: " + ex.Message); }
+        finally { _busy = null; ReadAll(); }
     }
 
-    void UndoImport_Click(object s, RoutedEventArgs e)
+    void UndoKovaaks()
     {
-        if (GameRunning()) { Say("Close Deadlock first, then undo."); return; }
-        try
-        {
-            Game().Undo();
-            if (_s.Addons != null && Directory.Exists(_s.Addons) && Painter.FindOurs(_s.Addons, Painter.SoundMarker) is { } p) File.Delete(p.File);
-            Say("Import undone. Your old Deadlock settings and hit sounds are back.");
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { Say("Couldn't undo everything: " + ex.Message); }
-        RefreshImport();
+        Game().Undo();
+        if (AddonsNow is string a && Painter.FindOurs(a, Painter.SoundMarker) is { } p) File.Delete(p.File);
+        _importTouched = _volumeTouched = false; Say(Tone.Good, "Your old Deadlock settings and hit sounds are back.");
     }
 }

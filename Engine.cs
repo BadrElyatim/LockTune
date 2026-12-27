@@ -64,13 +64,21 @@ public static class Vpk
     }
 
     /// <summary>Reads one file from Deadlock's own archives (citadel/pak01).</summary>
-    public static byte[] FromGame(string citadel, string path)
+    public static byte[] FromGame(string citadel, string path) =>
+        FromGame(citadel, new HashSet<string> { path }).GetValueOrDefault(path) ?? throw new InvalidDataException("Deadlock no longer has " + path + ".");
+
+    /// <summary>Reads several files in one go. Files the game doesn't have are left out.</summary>
+    public static Dictionary<string, byte[]> FromGame(string citadel, HashSet<string> paths)
     {
         using var s = File.Open(Path.Combine(citadel, "pak01_dir.vpk"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        var e = ReadTree(s, out long start).FirstOrDefault(x => x.Path == path) ?? throw new InvalidDataException("Deadlock no longer has " + path + ".");
-        if (e.Archive == 0x7FFF) return ReadFile(s, start, e);
-        using var p = File.Open(Path.Combine(citadel, $"pak01_{e.Archive:000}.vpk"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        return ReadFile(p, 0, e with { Archive = 0x7FFF });
+        var found = new Dictionary<string, byte[]>();
+        foreach (var e in ReadTree(s, out long start).Where(x => paths.Contains(x.Path)))
+        {
+            if (e.Archive == 0x7FFF) { found[e.Path] = ReadFile(s, start, e); continue; }
+            using var p = File.Open(Path.Combine(citadel, $"pak01_{e.Archive:000}.vpk"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            found[e.Path] = ReadFile(p, 0, e with { Archive = 0x7FFF });
+        }
+        return found;
     }
 
     public static void Write(string path, IEnumerable<(string Path, byte[] Data)> files)
@@ -157,7 +165,14 @@ public static class Heroes
     }
 }
 
-public sealed record PackInfo(string File, string Colour, bool Glow, bool Flat); // Glow: made by 2.4, which also turned on the game's bloom
+/// <param name="Glow">Made by 2.4, which also turned on the game's bloom.</param>
+/// <param name="Text">Everything the pack says about itself, one "name=value" per line.</param>
+public sealed record PackInfo(string File, string Colour, bool Glow, bool Flat, string Text)
+{
+    /// <summary>The heroes that have their own colour in this pack.</summary>
+    public Dictionary<string, Rgb> Heroes { get; } = Regex.Matches(Text, "^([^=\n]+)=(#[0-9A-F]{6})$", RegexOptions.Multiline).Where(m => m.Groups[1].Value != "colour")
+        .GroupBy(m => m.Groups[1].Value).ToDictionary(g => g.Key, g => Rgb.TryParse(g.First().Groups[2].Value, out var c) ? c : default);
+}
 public sealed record BuildResult(string File, int Files, int Coloured, List<string> Overrides);
 
 public static class Painter
@@ -304,7 +319,7 @@ public static class Painter
                 var m = Vpk.ReadTree(s, out long st).FirstOrDefault(e => e.Path == marker);
                 if (m == null) continue;
                 var txt = Encoding.UTF8.GetString(Vpk.ReadFile(s, st, m));
-                return new PackInfo(f, Regex.Match(txt, "colour=(#[0-9A-F]{6})").Groups[1].Value, Regex.IsMatch(txt, @"^glow=(?!1\s)\d", RegexOptions.Multiline), txt.Contains("\nlook=kovaaks\n"));
+                return new PackInfo(f, Regex.Match(txt, "colour=(#[0-9A-F]{6})").Groups[1].Value, Regex.IsMatch(txt, @"^glow=(?!1\s)\d", RegexOptions.Multiline), txt.Contains("\nlook=kovaaks\n"), txt);
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or IndexOutOfRangeException or ArgumentException) { }
         return null;
